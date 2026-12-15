@@ -194,3 +194,16 @@ legacy command alias or automatic import of earlier Go Glurp or Slurp config and
 archives. Existing legacy state is not automatically read, migrated, or deleted.
 Historical `.agents/plans/` documents are retained as provenance. Current internal
 interfaces are documented in [rust-interfaces.md](docs/rust-interfaces.md).
+
+## Operator insights
+
+The [operator-insights skill](.agents/skills/operator-insights/SKILL.md) compares chat archives with Operatorworks commits, docs, issues and PRs to recommend user-facing improvements. Ask your agent to run `operator-insights`, or follow the skill's collection and analysis commands. For a private offline run with an existing archive, set `archive` and `repo_parent` to your archive and checkout directories, then run the helper.
+
+```sh
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/operator-insights.XXXXXXXX")
+python3 -IS .agents/skills/operator-insights/scripts/insights.py \
+  --archive "$archive" --discover "$repo_parent" --offline > "$work/evidence.json"
+```
+
+Use `--native` for local transcripts when SSH is unavailable. Run the synthetic helper test with `make insights-test`.
