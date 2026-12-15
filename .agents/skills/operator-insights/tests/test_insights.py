@@ -15,7 +15,8 @@ SCRIPT = HERE.parent / 'scripts' / 'insights.py'
 
 
 def fixture_env(**kwargs):
-    return dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    return dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                 GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.hooksPath',
                 GIT_CONFIG_VALUE_0=os.devnull, **kwargs)
 
@@ -64,8 +65,8 @@ class InsightsTest(unittest.TestCase):
                 subprocess.run(git + ['-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
                                       'commit', '-q', '--allow-empty', '-m', msg], check=True, env=env)
             cmd = [sys.executable, '-IS', SCRIPT, '--offline', '--archive', root, '--repo', 'crew=' + str(repo)]
-            output = subprocess.check_output(cmd, text=True)
-            self.assertEqual(output, subprocess.check_output(cmd, text=True))
+            output = subprocess.check_output(cmd, text=True, env=env)
+            self.assertEqual(output, subprocess.check_output(cmd, text=True, env=env))
             self.assertNotIn(str(root), output)
             self.assertNotIn('PRIVATE_CANARY', output)
             result = json.loads(output)
@@ -115,6 +116,17 @@ class RegressionTest(unittest.TestCase):
 
     def signal(self, report, repo, tag):
         return next(row for row in report['evidence'] if (row['repo'], row['signal']) == (repo, tag))
+
+    def test_fixture_ignores_inherited_git_dir(self):
+        decoy = self.root / 'decoy'
+        checkout = self.root / 'checkout'
+        for path in (decoy, checkout):
+            subprocess.run(['git', 'init', '-q', path], check=True, env=self.env)
+        with patch.dict(os.environ, GIT_DIR=str(decoy / '.git')):
+            actual = subprocess.check_output(
+                ['git', '-C', checkout, 'rev-parse', '--absolute-git-dir'],
+                text=True, env=fixture_env()).strip()
+        self.assertEqual(Path(actual), checkout / '.git')
 
     def test_recursive_json(self):
         nested = '[' * 200000 + ']' * 200000
