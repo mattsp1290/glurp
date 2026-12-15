@@ -1,0 +1,2 @@
+Document how to resume a session
+Explain permission denied during startup

@@ -33,3 +33,5 @@ jobs:
         run: cargo build --release --locked
       - name: Test the release manifest and installer
         run: python3 -S distribution/tests/run_tests.py
+      - name: Test operator insights
+        run: python3 -IS .agents/skills/operator-insights/tests/test_insights.py
