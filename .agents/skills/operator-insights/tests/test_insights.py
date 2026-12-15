@@ -74,5 +74,174 @@ class InsightsTest(unittest.TestCase):
             self.assertNotIn('terminal resize', rows)
 
 
+
+class RegressionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(os.environ, HOME=tmp.name, PATH=tmp.name + os.pathsep + os.defpath,
+                        GIT_CONFIG_NOSYSTEM='1')
+
+    def write(self, path, content):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        return target
+
+    def rows(self, path, *records):
+        return self.write(path, ''.join(json.dumps(record) + '\n' for record in records))
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, '-IS', SCRIPT, *args], env=self.env,
+                              cwd=self.root, capture_output=True, text=True)
+
+    def report(self, *args):
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        return json.loads(result.stdout)
+
+    def archive(self, *args):
+        return self.report('--offline', '--archive', self.root, *args)
+
+    def signal(self, report, repo, tag):
+        return next(row for row in report['evidence'] if (row['repo'], row['signal']) == (repo, tag))
+
+    def test_recursive_json(self):
+        nested = '[' * 200000 + ']' * 200000
+        valid = '{"role":"user","content":"crew resume"}'
+        self.write('hosts/source/codex/one.jsonl', nested + '\n' + valid)
+        self.write('hosts/source/opencode/one.json', nested)
+        report = self.archive()
+        self.signal(report, 'crew', 'resume')
+        self.assertEqual(report['counts']['unrecognized_records'], 1)
+        self.assertEqual(report['counts']['unreadable_files'], 1)
+
+    def test_compressed(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest('stdlib compression.zstd unavailable')
+        path = self.write('hosts/source/codex/one.jsonl.zst', 'broken frame')
+        path.with_name('two.jsonl.zst').write_bytes(zstd.compress(b'{"role":"user","content":"crew resume"}'))
+        report = self.archive()
+        self.signal(report, 'crew', 'resume')
+        self.assertEqual(report['counts']['unreadable_files'], 1)
+
+    def test_field_types(self):
+        parts = [None, {'tool':'bash','state':None}, {'tool':'bash','state':{'input':4}},
+                 {'type':'text','text':'crew resume'}]
+        self.rows('hosts/source/opencode/one.json', {'messages': [
+            None, {'info':None,'parts':False}, {'info':{'role':'user'},'parts':parts}]})
+        self.rows('hosts/source/claude/one.jsonl', {'message': {'role':'user','content': [
+            None, {'type':'tool_use','name':None}, {'type':'tool_result','is_error':True,'content':5},
+            {'type':'tool_result','is_error':True,'content':'beans timeout'}]}})
+        report = self.archive()
+        self.signal(report, 'crew', 'resume')
+        self.signal(report, 'beans', 'timeouts')
+        self.assertEqual(report['counts']['sessions'], 2)
+
+    def test_raw_filename(self):
+        self.rows('hosts/source/codex/' + os.fsdecode(b'\xff') + '.jsonl',
+                  {'role':'user','content':'crew resume'})
+        self.signal(self.archive(), 'crew', 'resume')
+
+    def test_private_diagnostic(self):
+        for options in [('--archve', 'PRIVATE_CANARY'), ('--native=PRIVATE_CANARY',)]:
+            result = self.cli(*options)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn('PRIVATE_CANARY', result.stderr)
+            self.assertIn('Invalid arguments', result.stderr)
+
+    def test_command_context(self):
+        def call(id_, directory):
+            return {'payload':{'type':'function_call', 'name':'exec_command', 'call_id':id_,
+                               'arguments':json.dumps({'cmd':'git status','workdir':directory})}}
+
+        def failure(id_, message):
+            return {'payload':{'type':'function_call_output','call_id':id_, 'output':message}}
+
+        self.rows('hosts/source/codex/one.jsonl', {'type':'session_meta','payload':{'cwd':'crew'}},
+                  call('first','/projects/beans'), {'type':'turn_context','payload':{'cwd':'openpane'}},
+                  call('next','/projects/glurp'), {'role':'user','content':'resize'},
+                  failure('next','permission denied'), failure('first','timed out'))
+        pairs = {(r['repo'],r['signal']) for r in self.archive()['evidence']}
+        self.assertEqual(pairs, {('openpane','terminal resize'), ('beans','git status'),
+                                 ('glurp','git status'), ('beans','status inspection'), ('glurp','status inspection'),
+                                 ('beans','timeouts'), ('glurp','permission failure')})
+
+    def test_history_reset(self):
+        path = self.rows('crew/history.jsonl', {'display':'timeout'},
+                         {'workspace':'beans','display':'resume'},
+                         *[{'workspace':v,'display':'permission denied'} for v in (None, '', 12)],
+                         {'display':'timeout'})
+        report = self.report('--offline','--extra',path)
+        self.assertEqual([(r['repo'], r['signal']) for r in report['evidence']], [('beans','resume')])
+
+    def test_native_roots(self):
+        for key in ('CODEX_HOME','CLAUDE_CONFIG_DIR','PI_CODING_AGENT_DIR','PI_CODING_AGENT_SESSION_DIR'):
+            self.env[key] = ''
+        for path in ('.codex/sessions', '.codex/archived_sessions', '.claude/projects', '.pi/agent/sessions'):
+            self.rows(path + '/shared.jsonl', {'role':'user','content':'crew resume'})
+        self.rows('sessions/decoy.jsonl', {'role':'user','content':'beans timeout'})
+        report = self.report('--native','--offline')
+        self.assertEqual(report['counts']['sessions'], 4)
+        self.assertEqual(self.signal(report,'crew','resume')['sources']['prompt']['count'], 4)
+
+    def test_default_archive(self):
+        self.rows('.local/share/glurp/hosts/source/pi/one.jsonl', {'role':'user','content':'crew resume'})
+        for value in ('', 'relative'):
+            with self.subTest(xdg=value):
+                self.env['XDG_DATA_HOME'] = value
+                self.signal(self.report('--offline'), 'crew', 'resume')
+
+    def test_github_listings(self):
+        self.write('gh', """#!/bin/sh
+case "$1" in
+auth) exit 0 ;;
+issue) echo '[{"number":2,"state":"OPEN","title":"resume"}]' ;;
+pr) printf '%s' "$PAYLOAD" ;;
+esac
+""").chmod(0o700)
+        self.rows('hosts/source/pi/one.jsonl', {'role':'user','content':'crew resume'})
+        valid = {'number':1,'state':'OPEN','title':'resume'}
+        for raw in ('bad', '{}', 'null', '[false]', '[{}]', '[' * 2000 + ']' * 2000,
+                    json.dumps([valid, dict(valid, title=None)])):
+            with self.subTest(payload=raw[:16]):
+                self.env['PAYLOAD'] = raw
+                report = self.report('--archive', self.root)
+                coverage = report['coverage']['crew']
+                self.assertEqual(coverage['pr'], 'unavailable')
+                self.assertEqual(coverage['issue_scanned'], 1)
+                self.assertEqual(self.signal(report,'crew','resume')['repository_refs'], {'issue':['#2 OPEN']})
+
+    def test_discovery_and_doc_lines(self):
+        repo = self.root / 'repo'
+        subprocess.run(['git','init','-q',repo], check=True, env=self.env)
+        def git(*args):
+            return subprocess.check_output(['git','-C',repo,*args], env=self.env, text=True).strip()
+
+        self.write('repo/README.md', '# Intro\f\u2028\rtext\n## Known issues\n### Details\nresume\n## Other\nretry\n')
+        git('add','.')
+        git('-c','user.name=Fixture','-c','user.email=fixture.invalid','commit','-qm','initial')
+        blob = git('rev-parse','HEAD:README.md')[:12]
+        git('remote','add','origin','placeholder')
+        self.rows('hosts/source/pi/one.jsonl', {'role':'user','content':'crew resume retry'})
+        for remote, expected in [('https://notgithub.com/operatorworks/crew.git',0),
+                                 ('https://example.invalid/github.com/operatorworks/crew',0),
+                                 ('git@github.com:other/crew.git',0),
+                                 ('https://github.com/operatorworks/crew.git',1),
+                                 ('git@github.com:operatorworks/crew.git',1)]:
+            with self.subTest(remote=remote):
+                git('remote','set-url','origin',remote)
+                report = self.archive('--discover',self.root)
+                self.assertEqual(report['counts']['repositories'],expected)
+                if expected:
+                    self.assertEqual(self.signal(report,'crew','resume')['repository_refs'],
+                                     {'known issue':[blob + ':L4']})
+                    self.assertEqual(self.signal(report,'crew','retry')['repository_refs'], {'doc':[blob + ':L6']})
+
+
 if __name__ == '__main__':
     unittest.main()

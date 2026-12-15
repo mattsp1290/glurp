@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+from urllib.parse import urlsplit
 
 REPOS = ('agent-run', 'beans', 'crew', 'glurp', 'latchlane', 'openpane', 'switchboard')
 REPO = re.compile(r'(?<![\w])(' + '|'.join(REPOS) + r')(?![\w])', re.I)
@@ -60,29 +62,42 @@ def run(cmd):
 
 
 def short(value):
-    return hashlib.sha256(value.encode()).hexdigest()[:12]
+    return hashlib.sha256(os.fsencode(value)).hexdigest()[:12]
 
 
 def labels(text):
     return [name for name, pattern in PATTERNS.items() if pattern.search(text)]
 
 
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def objects(value):
+    if isinstance(value, list):
+        yield from (item for item in value if isinstance(item, dict))
+
+
+def as_str(value):
+    return value if isinstance(value, str) else ''
+
+
 def blocks(value):
     if isinstance(value, str):
         return value
-    return '\n'.join(b.get('text', '') for b in value or [] if isinstance(b, dict)
-                     and b.get('type') in ('text', 'input_text') and isinstance(b.get('text'), str))
+    return '\n'.join(b.get('text', '') for b in objects(value)
+                     if b.get('type') in ('text', 'input_text') and isinstance(b.get('text'), str))
 
 
 def events(j):
     typ = j.get('type')
-    p = j.get('payload') or {}
-    m = j.get('message') or j
+    p = as_dict(j.get('payload'))
+    m = as_dict(j.get('message')) or j
     if j.get('messages') and isinstance(j.get('info'), dict):
         yield 'cwd', j['info'].get('directory', '')
     if typ == 'event_msg' and p.get('type') == 'user_message':
         yield 'prompt', p.get('message', '')
-    if typ == 'session_meta':
+    if typ in ('session_meta', 'turn_context') and 'cwd' in p:
         yield 'cwd', p.get('cwd', '')
     if j.get('cwd'):
         yield 'cwd', j['cwd']
@@ -91,35 +106,23 @@ def events(j):
     if m.get('role') == 'user' or typ == 'user':
         body = m.get('content', [])
         yield 'prompt', blocks(body)
-        for b in body if isinstance(body, list) else []:
+        for b in objects(body):
             if b.get('type') == 'tool_result' and b.get('is_error'):
                 yield 'failure', blocks(b.get('content'))
     if m.get('role') == 'toolResult' and m.get('isError'):
         yield 'failure', blocks(m.get('content'))
-    if p.get('type') in ('function_call', 'custom_tool_call') and p.get('name','').split('.')[-1] in ('exec_command','bash'):
-        arg = p.get('arguments', '')
-        if isinstance(arg, str):
-            try:
-                yield 'command', json.loads(arg).get('cmd', '')
-            except ValueError:
-                pass
-    if p.get('type') == 'function_call_output':
-        output = blocks(p.get('output'))
-        status = re.search(r'Process exited with code (\d+)', output[:2048])
-        if (status and int(status[1]) != 0) or (not status and FAILED.search(output[:2048])):
-            yield 'failure', output[:4096]
-    for b in m.get('content', []) if isinstance(m.get('content'), list) else []:
-        if b.get('type') in ('tool_use','toolCall') and b.get('name','').lower() == 'bash':
-            yield 'command', (b.get('input') or b.get('arguments') or {}).get('command', '')
-    for msg in j.get('messages', []):
-        if msg.get('info', {}).get('role') == 'user':
+    for b in objects(m.get('content')):
+        if b.get('type') in ('tool_use','toolCall') and as_str(b.get('name')).lower() == 'bash':
+            yield 'command', (as_dict(b.get('input')) or as_dict(b.get('arguments'))).get('command', '')
+    for msg in objects(j.get('messages')):
+        if as_dict(msg.get('info')).get('role') == 'user':
             yield 'prompt', blocks(msg.get('parts'))
-        for part in msg.get('parts', []):
-            state = part.get('state', {})
+        for part in objects(msg.get('parts')):
+            state = as_dict(part.get('state'))
             if state.get('status') == 'error':
                 yield 'failure', state.get('error', '')
             if part.get('tool') == 'bash':
-                yield 'command', state.get('input', {}).get('command', '')
+                yield 'command', as_dict(state.get('input')).get('command', '')
 
 
 def walk(root):
@@ -142,12 +145,12 @@ def sources(a):
                     yield from transcripts(host / h, h, host.name)
     if a.native:
         home = Path.home()
-        codex = Path(os.getenv('CODEX_HOME', home / '.codex'))
+        codex = Path(os.getenv('CODEX_HOME') or home / '.codex')
         for root in ('sessions','archived_sessions'):
-            yield from transcripts(codex / root, 'codex')
-        yield from transcripts(Path(os.getenv('CLAUDE_CONFIG_DIR', home / '.claude')) / 'projects', 'claude')
-        pi = Path(os.getenv('PI_CODING_AGENT_DIR', home / '.pi/agent'))
-        yield from transcripts(Path(os.getenv('PI_CODING_AGENT_SESSION_DIR', pi / 'sessions')), 'pi')
+            yield from transcripts(codex / root, 'codex', 'native/' + root)
+        yield from transcripts(Path(os.getenv('CLAUDE_CONFIG_DIR') or home / '.claude') / 'projects', 'claude')
+        pi = Path(os.getenv('PI_CODING_AGENT_DIR') or home / '.pi/agent')
+        yield from transcripts(Path(os.getenv('PI_CODING_AGENT_SESSION_DIR') or pi / 'sessions'), 'pi')
     for root in a.extra:
         for path in ([root] if root.is_file() else walk(root)):
             if not path.is_symlink() and path.name.endswith(('.prompt.md', '.log', 'history.jsonl')):
@@ -162,25 +165,51 @@ def transcripts(root, harness, namespace='native'):
 
 def scan(path, harness, identity, counts):
     ref = harness + '-' + short(identity)
-    context = set(REPO.findall(str(path.parent).lower())) if harness == 'extra' else set()
+    cwd = str(path.parent) if harness == 'extra' and path.suffix != '.jsonl' else ''
+    calls = {}
     hits = set()
 
-    def record(kind, text):
-        nonlocal context
-        if not isinstance(text,str) or not text or text.lstrip().startswith(('<environment_context>', '# AGENTS.md')):
-            return
+    def record(kind, text, workdir=None):
+        nonlocal cwd
         if kind == 'cwd':
-            context = set(REPO.findall(text.lower()))
+            cwd = as_str(text)
+            return
+        if not isinstance(text,str) or not text or text.lstrip().startswith(('<environment_context>', '# AGENTS.md')):
             return
         # Only attribute single-repo evidence. Large pasted context is ambiguous.
         if len(text) > 32000:
             return
         named = set(REPO.findall(text.lower()))
-        owners = named or context
+        owners = named or set(REPO.findall(cwd.lower()))
+        if workdir is not None:
+            owners = set(REPO.findall(workdir.lower()))
         if len(owners) == 1:
             for tag in labels(text):
                 hits.add((next(iter(owners)), tag, kind))
 
+    def consume(j):
+        for kind, text in events(j):
+            record(kind, text)
+        payload = as_dict(j.get('payload'))
+        typ = payload.get('type')
+        call_id = as_str(payload.get('call_id'))
+        if typ in ('function_call', 'custom_tool_call'):
+            if as_str(payload.get('name')).split('.')[-1] not in ('exec_command', 'bash'):
+                return
+            args = as_dict(json.loads(as_str(payload.get('arguments'))))
+            workdir = as_str(args.get('workdir'))
+            directory = os.path.normpath(os.path.join(cwd, workdir)) if workdir else None
+            if call_id:
+                calls[call_id] = directory if directory is not None else cwd
+            record('command', args.get('cmd'), directory)
+        elif typ == 'function_call_output':
+            directory = calls.pop(call_id, None)
+            output = blocks(payload.get('output'))
+            status = re.search(r'Process exited with code ([0-9]+)', output[:2048])
+            if (status and status[1].strip('0')) or (not status and FAILED.search(output[:2048])):
+                record('failure', output[:4096], directory)
+
+    read_errors = (ValueError, OSError, EOFError, RecursionError, AttributeError, TypeError)
     if path.suffix == '.zst':
         try:
             from compression import zstd
@@ -188,6 +217,7 @@ def scan(path, harness, identity, counts):
             counts['compressed_skipped'] += 1
             return None, hits
         opener = zstd.open
+        read_errors += (zstd.ZstdError,)
     else:
         opener = open
     try:
@@ -209,14 +239,32 @@ def scan(path, harness, identity, counts):
                             record('cwd', j.get('workspace',''))
                             record('extra prompt', j.get('display',''))
                         else:
-                            for kind, text in events(j):
-                                record(kind, text)
-                    except (ValueError, TypeError, AttributeError):
+                            consume(j)
+                    except (ValueError, TypeError, AttributeError, RecursionError):
                         counts['unrecognized_records'] += 1
-    except (ValueError, OSError, EOFError, AttributeError, TypeError):
+    except read_errors:
         counts['unreadable_files'] += 1
         return None, set()
     return ref, hits
+
+
+def github_repo(remote):
+    if '://' in remote:
+        try:
+            url = urlsplit(remote)
+            if url.scheme not in ('https', 'ssh', 'git') or url.hostname != 'github.com':
+                return None
+        except ValueError:
+            return None
+        path = url.path.removeprefix('/')
+    else:
+        match = re.fullmatch(r'(?:[\w.-]+@)?github\.com:(.+)', remote, re.I | re.ASCII)
+        if not match:
+            return None
+        path = match[1]
+    owner, _, name = path.lower().partition('/')
+    name = name.removesuffix('.git')
+    return name if owner == 'operatorworks' and name in REPOS else None
 
 
 def discover(root):
@@ -225,13 +273,13 @@ def discover(root):
         if '.git' in dirs + files:
             dirs.clear()
             url = run(['git','-C',base,'remote','get-url','origin']) or ''
-            match = re.search(r'github\.com[:/]operatorworks/([^/]+?)(?:\.git)?$', url.strip(), re.I)
-            if match and match[1].lower() in REPOS:
+            name = github_repo(url.strip())
+            if name:
                 git = ['git','-C',base,'show','-s','--format=%ct']
                 for revision in ('refs/remotes/origin/main','refs/heads/main','HEAD'):
                     stamp = run(git + [revision])
                     if stamp and stamp.strip().isdigit():
-                        candidates[match[1].lower()].append((int(stamp), base, revision))
+                        candidates[name].append((int(stamp), base, revision))
                         break
         else:
             dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('node_modules','target','scratch')]
@@ -269,10 +317,11 @@ def mine(name, checkout, gh, counts):
             if body is None:
                 continue
             known_file = bool(re.search(r'known[ _-]issues',doc,re.I))
-            known_section = False
-            for i, line in enumerate(body.splitlines(),1):
-                if line.startswith('#'):
-                    known_section = bool(re.search(r'known[ _-]issues',line,re.I))
+            known_section = 0
+            for i, line in enumerate(body.split('\n'), 1):
+                heading = re.match(r'^ {0,3}(#{1,6})(?:\s|$)', line)
+                if heading and (not known_section or len(heading[1]) <= known_section):
+                    known_section = len(heading[1]) if re.search(r'known[ _-]issues', line, re.I) else 0
                 if known_file or known_section or doc.lower().startswith(('docs/','readme')):
                     add('known issue' if known_file or known_section else 'doc',
                         blob[:12] + ':L' + str(i), line)
@@ -282,18 +331,32 @@ def mine(name, checkout, gh, counts):
             raw = run(['gh',kind,'list','--repo','operatorworks/'+name,'--state','all',
                        '--limit','60','--json','number,title,state'])
             if raw:
-                items = json.loads(raw)
+                try:
+                    listing = json.loads(raw)
+                except (ValueError, RecursionError):
+                    listing = None
+                if isinstance(listing, list) and all(
+                    isinstance(item, dict) and type(item.get('number')) is int
+                    and item.get('state') in ('OPEN', 'CLOSED', 'MERGED')
+                    and isinstance(item.get('title'), str) for item in listing
+                ):
+                    items = listing
         coverage[kind] = 'available' if items is not None else 'unavailable'
         if items is not None:
             coverage[kind + '_scanned'] = len(items)
         for item in items or []:
-            if type(item['number']) is int and item['state'] in ('OPEN','CLOSED','MERGED'):
-                add(kind, '#' + str(item['number']) + ' ' + item['state'], item['title'])
+            add(kind, '#' + str(item['number']) + ' ' + item['state'], item['title'])
     return references, coverage
 
 
+class PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, 'Invalid arguments. See --help.\n')
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = PrivateParser(prog='insights.py', description=__doc__)
     p.add_argument('--archive',type=Path)
     p.add_argument('--native',action='store_true')
     p.add_argument('--extra',action='append',type=Path,default=[])
@@ -304,7 +367,8 @@ def main():
     if a.native and a.archive:
         p.exit(2, 'Choose either archive or native primary sources.\n')
     if not (a.native or a.extra or a.archive):
-        a.archive = Path(os.getenv('XDG_DATA_HOME',Path.home()/'.local/share')) / 'glurp'
+        data = Path(os.getenv('XDG_DATA_HOME') or '')
+        a.archive = (data if data.is_absolute() else Path.home() / '.local/share') / 'glurp'
     repos = discover(a.discover) if a.discover else {}
     for spec in a.repo:
         name, sep, path = spec.partition('=')
