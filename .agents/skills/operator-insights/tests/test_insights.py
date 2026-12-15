@@ -236,6 +236,28 @@ class RegressionTest(unittest.TestCase):
                                 ('crew','git status'),('crew','status inspection'),('crew','permission failure'),
                                 ('beans','git status'),('beans','status inspection'),('beans','timeouts')})
 
+    def test_nested_poll_owner(self):
+        records = [{'type':'session_meta', 'payload':{'cwd':'/work/crew'}}]
+        def exchange(key, script, output):
+            records.extend([
+                {'payload':{'type':'custom_tool_call', 'call_id':key, 'name':'exec', 'input':script}},
+                {'payload':{'type':'custom_tool_call_output', 'call_id':key, 'output':output}}])
+        launch = 'text(await tools.exec_command({cmd:"git status",workdir:"../beans"}))'
+        exchange('launch', launch, json.dumps({'session_id':42, 'output':''}))
+        poll = 'text(await tools.write_stdin({session_id:42,chars:""}))'
+        exchange('dynamic', poll.replace('42', 'selected'), 'timed out')
+        exchange('unknown', poll.replace('42', '7'), 'timed out')
+        exchange('multiple', poll + ';' + poll.replace('42', '7'), 'timed out')
+        exchange('continued', poll, json.dumps({'session_id':42, 'output':''}))
+        exchange('end', poll, json.dumps({'exit_code':1, 'output':'permission denied'}))
+        exchange('finished', poll, 'timed out')
+        exchange('cell', launch, 'Script running with cell ID g1:2')
+        exchange('pollcell', 'text(await tools.wait({cell_id:"g1:2"}))', 'Script failed exit code 1: file not found')
+        self.rows('hosts/source/codex/one.jsonl', *records)
+        failures = {(r['repo'], r['signal']) for r in self.archive()['evidence']
+                    if 'failure' in r['sources']}
+        self.assertEqual(failures, {('beans', 'permission failure'), ('beans', 'missing file')})
+
     def test_explicit_attribution(self):
         records = []
         for key, (cmd, directory, error) in enumerate([
@@ -262,6 +284,15 @@ class RegressionTest(unittest.TestCase):
         sources = self.signal(self.archive(),'crew','resume')['sources']
         self.assertEqual(sources['prompt']['count'],1)
         self.assertEqual(sources['agent prompt']['count'],3)
+
+    def test_mixed_claude_sidechain(self):
+        prompt = {'role':'user', 'content':'crew resume'}
+        self.rows('hosts/source/claude/mixed.jsonl', dict(prompt, isSidechain=False),
+                  {'role':'assistant', 'isSidechain':True}, dict(prompt, isSidechain=True),
+                  {'role':'user', 'content':'crew retry'})
+        report = self.archive()
+        self.assertEqual(set(self.signal(report, 'crew', 'resume')['sources']), {'prompt', 'agent prompt'})
+        self.assertEqual(set(self.signal(report, 'crew', 'retry')['sources']), {'prompt'})
 
     def test_bounded_inputs(self):
         large = 'x' * (1024 * 1024 + 1)

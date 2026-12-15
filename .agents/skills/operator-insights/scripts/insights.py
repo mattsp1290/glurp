@@ -115,6 +115,32 @@ def shell_results(value):
         yield {}, '\n'.join(plain)
 
 
+def nested_poll_id(command):
+    # Accept a single literal poll, optionally assigned or passed to an output helper.
+    # Dynamic arguments and batches have no reliable owner for the combined output.
+    match = re.fullmatch(
+        r'\s*(?:(?:const|let|var)\s+\w+\s*=\s*)?(?:(?:text|notify)\(\s*)?(?:await\s+)?'
+        r'(?:tools\.)?(write_stdin|wait)\s*\(\s*\{([^{}]*)\}\s*\)\s*\)?'
+        r'\s*;?\s*(?:(?:text|notify)\(\w+(?:\.\w+)*\)\s*;?\s*)?', command)
+    if not match:
+        return None
+    tool, fields = match.groups()
+    key = 'session_id' if tool == 'write_stdin' else 'cell_id'
+    # Decode only simple scalar fields, rejecting duplicate keys and expressions.
+    args = {}
+    for field in fields.rstrip().removesuffix(',').split(','):
+        pair = re.fullmatch(r"""\s*(?:"(\w+)"|'(\w+)'|(\w+))\s*:\s*(?:"([\w:-]*)"|'([\w:-]*)'|(\d+))\s*""", field)
+        if not pair:
+            return None
+        name = next(item for item in pair.groups()[:3] if item is not None)
+        if name in args:
+            return None
+        args[name] = next(item for item in pair.groups()[3:] if item is not None)
+    if args.get(key):
+        return key, args[key]
+    return None
+
+
 def events(j):
     typ = j.get('type')
     p = as_dict(j.get('payload'))
@@ -223,12 +249,11 @@ def scan(path, harness, identity, counts):
     def consume(j):
         nonlocal agent
         payload = as_dict(j.get('payload'))
-        if harness == 'claude' and j.get('isSidechain') is True:
-            agent = True
+        sidechain = harness == 'claude' and j.get('isSidechain') is True
         if harness == 'codex' and j.get('type') == 'session_meta':
             agent |= 'subagent' in as_dict(payload.get('source'))
         for kind, text in events(j):
-            record(kind, text)
+            record('agent prompt' if sidechain and kind == 'prompt' else kind, text)
         typ = payload.get('type')
         call_id = as_str(payload.get('call_id'))
         if typ in ('function_call', 'custom_tool_call'):
@@ -237,10 +262,15 @@ def scan(path, harness, identity, counts):
             ownership_text = None
             if typ == 'custom_tool_call' and name == 'exec':
                 command = as_str(payload.get('input'))
+                if re.search(r'\b(?:write_stdin|wait)\s*\(', command):
+                    session = nested_poll_id(command)
+                    if session in sessions and call_id:
+                        calls[call_id] = (sessions[session], session)
+                    return
             elif name in ('exec_command', 'bash', 'write_stdin'):
                 args = as_dict(json.loads(as_str(payload.get('arguments'))))
                 if name == 'write_stdin':
-                    session = str(args.get('session_id'))
+                    session = ('session_id', str(args.get('session_id')))
                     if session in sessions and call_id:
                         calls[call_id] = (sessions[session], session)
                     return
@@ -270,16 +300,19 @@ def scan(path, harness, identity, counts):
                     match = re.search(r'^Process running with session ID (\d+)', output[:2048], re.M)
                     running = match[1] if match else None
                 if running is not None:
-                    sessions[str(running)] = directory
+                    sessions['session_id', str(running)] = directory
+                cell = re.match(r'^Script running with cell ID ([\w:-]+)(?:\s|$)', output)
+                if cell:
+                    sessions['cell_id', cell[1]] = directory
                 if type(status) is not int:
                     match = re.search(r'^(?:Process exited with code|Script failed exit code) (-?\d+)',
                                       output[:2048], re.M | re.I)
                     status = int(match[1]) if match else None
-                if session and status is not None:
+                if session and (status is not None or output.startswith(('Script completed', 'Script terminated'))):
                     sessions.pop(session, None)
                 if status or (status is None and FAILED.search(output[:2048])):
                     message = output[:4096]
-                    record('failure', message, message if REPO.search(message) else directory)
+                    record('failure', message, message if not session and REPO.search(message) else directory)
 
     read_errors = (MemoryError, ValueError, OSError, EOFError, RecursionError, AttributeError, TypeError)
     if path.suffix == '.zst':
