@@ -1,4 +1,4 @@
-.PHONY: build release-build install test lint fmt-check distribution-test check ci
+.PHONY: build release-build install test lint fmt-check distribution-test insights-test check ci
 
 VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo dev)
 
@@ -22,6 +22,9 @@ fmt-check:
 distribution-test:
 	python3 -S distribution/tests/run_tests.py
 
-check: fmt-check lint test build distribution-test
+insights-test:
+	python3 -IS .agents/skills/operator-insights/tests/test_insights.py
+
+check: fmt-check lint test build distribution-test insights-test
 
 ci: check
