@@ -287,6 +287,39 @@ class RegressionTest(unittest.TestCase):
         self.assertEqual(report['counts']['extra_files'],1)
         self.assertEqual(self.signal(report,'crew','resume')['sources']['extra prompt']['count'],1)
 
+    def commit_docs(self, docs):
+        repo = self.root / 'repo'
+        subprocess.run(['git', 'init', '-q', repo], env=self.env, check=True)
+        for path, body in docs.items():
+            self.write('repo/' + path, body)
+        git = ['git', '-C', repo]
+        subprocess.run(git + ['add', '.'], check=True, env=self.env)
+        subprocess.run(git + ['-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
+                              'commit', '-qm', 'initial'], check=True, env=self.env)
+        self.rows('hosts/source/pi/one.jsonl', {'role':'user', 'content':'crew resume retry'})
+        return repo
+
+    def test_oversized_tracked_doc(self):
+        repo = self.commit_docs({'docs/a.md':'retry' + ' ' * (1024 * 1024),
+                                 'docs/b.md':'resume'})
+        report = self.archive('--repo', 'crew=' + str(repo))
+        self.assertEqual(report['coverage']['crew']['docs'], 'incomplete')
+        self.assertEqual(self.signal(report, 'crew', 'retry')['repository_refs'], {})
+        self.assertIn('doc', self.signal(report, 'crew', 'resume')['repository_refs'])
+
+    def test_explicit_checkout_roots(self):
+        repo = self.commit_docs({'docs/guide.md':'resume'})
+        linked = self.root / 'linked'
+        subprocess.run(['git', '-C', repo, 'worktree', 'add', '-q', '--detach', linked],
+                       check=True, env=self.env)
+        for path, expected in [(repo / 'docs', 'unavailable'), (linked, 'available')]:
+            with self.subTest(path=path):
+                report = self.archive('--repo', 'crew=' + str(path))
+                coverage = report['coverage']['crew']
+                self.assertEqual(coverage['history'], expected)
+                self.assertEqual(coverage['docs'], expected)
+                self.assertEqual(coverage['commits'], int(path == linked))
+
     def test_partial_clone(self):
         repo = self.root / 'origin'
         clone = self.root / 'copy'

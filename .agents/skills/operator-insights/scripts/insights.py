@@ -51,6 +51,7 @@ FAILED = re.compile(r'process exited with code [1-9]|exit code[: ]+[1-9]|permiss
 
 
 RECORD_LIMIT = 1024 * 1024
+TRACKED_DOC_LIMIT = 1024 * 1024
 DOCUMENT_LIMIT = 8 * RECORD_LIMIT
 
 
@@ -404,6 +405,10 @@ def mine(name, checkout, gh, counts):
             if not doc.lower().endswith(('.md','.rst','.txt')) or not meta.startswith('100'):
                 continue
             blob = meta.split()[-1]
+            size = run(git + ['cat-file', '-s', blob])
+            if size is None or int(size) > TRACKED_DOC_LIMIT:
+                coverage['docs'] = 'incomplete'
+                continue
             body = run(git + ['cat-file','blob',blob])
             if body is None:
                 coverage['docs'] = 'incomplete'
@@ -475,7 +480,8 @@ def main():
         name, sep, path = spec.partition('=')
         if name not in REPOS or not sep or not path:
             p.exit(2,'Expected a supported repository name and checkout.\n')
-        repos[name] = (Path(path),'HEAD')
+        root = run(['git', '-C', path, 'rev-parse', '--is-inside-work-tree', '--show-prefix'])
+        repos[name] = (Path(path), 'HEAD') if root == 'true\n\n' else None
 
     counts = Counter(sessions=0, extra_files=0, commits=0, repositories=0)
     evidence = defaultdict(lambda: defaultdict(set))
