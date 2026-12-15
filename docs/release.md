@@ -1,7 +1,7 @@
 # Releasing Glurp
 
 Glurp follows the install and update pattern used by
-[beans](https://github.com/mattsp1290/beans): GitHub Releases is the sole default
+[beans](https://github.com/operatorworks/beans): GitHub Releases is the sole default
 distribution origin, a POSIX installer bootstraps the CLI, and `glurp upgrade`
 replaces an installed binary. No package-registry release is configured.
 
