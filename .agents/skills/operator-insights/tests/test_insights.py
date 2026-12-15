@@ -133,9 +133,13 @@ class RegressionTest(unittest.TestCase):
             self.skipTest('stdlib compression.zstd unavailable')
         path = self.write('hosts/source/codex/one.jsonl.zst', 'broken frame')
         path.with_name('two.jsonl.zst').write_bytes(zstd.compress(b'{"role":"user","content":"crew resume"}'))
+        oversized = b'x' * (3 * 1024 * 1024) + b'\n{"role":"user","content":"beans retry"}'
+        path.with_name('large.jsonl.zst').write_bytes(zstd.compress(oversized))
         report = self.archive()
         self.signal(report, 'crew', 'resume')
+        self.signal(report, 'beans', 'retry')
         self.assertEqual(report['counts']['unreadable_files'], 1)
+        self.assertEqual(report['counts']['skipped_oversized'], 1)
 
     def test_field_types(self):
         parts = [None, {'tool':'bash','state':None}, {'tool':'bash','state':{'input':4}},
@@ -189,6 +193,49 @@ class RegressionTest(unittest.TestCase):
                                  ('glurp','git status'), ('beans','status inspection'), ('glurp','status inspection'),
                                  ('beans','timeouts'), ('glurp','permission failure')})
 
+    def test_bounded_inputs(self):
+        large = 'x' * (1024 * 1024 + 1)
+        self.write('hosts/source/claude/one.jsonl',large + '\n{"role":"user","content":"crew resume"}')
+        self.write('hosts/source/opencode/one.json',large * 9)
+        report = self.archive()
+        self.signal(report,'crew','resume')
+        self.assertEqual(report['counts']['skipped_oversized'],2)
+        self.assertEqual(report['counts']['sessions'],1)
+
+    def test_malformed_only(self):
+        self.write('hosts/source/codex/one.jsonl','invalid\n{\n')
+        result = self.cli('--offline','--archive',self.root)
+        counts = json.loads(result.stdout)['counts']
+        self.assertEqual(counts['sessions'],0)
+        self.assertEqual(counts['malformed_files'],1)
+        self.assertEqual(counts['unrecognized_records'],2)
+        self.assertNotEqual(result.returncode,0)
+
+    def test_extra_alias(self):
+        path = self.write('crew/one.prompt.md','resume')
+        report = self.report('--offline','--extra',path.parent,'--extra','crew/one.prompt.md')
+        self.assertEqual(report['counts']['extra_files'],1)
+        self.assertEqual(self.signal(report,'crew','resume')['sources']['extra prompt']['count'],1)
+
+    def test_partial_clone(self):
+        repo = self.root / 'origin'
+        clone = self.root / 'copy'
+        def git(*args):
+            return subprocess.check_output(['git',*args],env=self.env,stderr=subprocess.PIPE)
+        git('init','-q',repo)
+        self.write('origin/README.md','crew resume')
+        git('-C',repo,'add','.')
+        git('-C',repo,'-c','user.name=Fixture','-c','user.email=fixture.invalid','commit','-qm','initial')
+        git('-C',repo,'config','uploadpack.allowFilter','true')
+        git('clone','--filter=blob:none','--no-checkout',repo.as_uri(),clone)
+        packs = clone / '.git/objects/pack'
+        before = set(packs.iterdir())
+        self.rows('hosts/source/pi/one.jsonl',{'role':'user','content':'crew resume'})
+        report = self.archive('--repo','crew=' + str(clone))
+        self.assertEqual(set(packs.iterdir()),before)
+        self.assertEqual(report['coverage']['crew']['docs'],'incomplete')
+        self.assertEqual(self.signal(report,'crew','resume')['repository_refs'],{})
+
     def test_history_reset(self):
         path = self.rows('crew/history.jsonl', {'display':'timeout'},
                          {'workspace':'beans','display':'resume'},
@@ -240,7 +287,7 @@ esac
         def git(*args):
             return subprocess.check_output(['git','-C',repo,*args], env=self.env, text=True).strip()
 
-        self.write('repo/README.md', '# Intro\f\u2028\rtext\n## Known issues\n### Details\nresume\n## Other\nretry\n')
+        self.write('repo/README.md', '# Intro\f\u2028\rtext\n## Known issues\n~~~sh\n# comment\n~~~\nresume\n## Other\n````md\n```\n## Known issues\n````\nretry\n')
         git('add','.')
         git('-c','user.name=Fixture','-c','user.email=fixture.invalid','commit','-qm','initial')
         blob = git('rev-parse','HEAD:README.md')[:12]
@@ -257,8 +304,8 @@ esac
                 self.assertEqual(report['counts']['repositories'],expected)
                 if expected:
                     self.assertEqual(self.signal(report,'crew','resume')['repository_refs'],
-                                     {'known issue':[blob + ':L4']})
-                    self.assertEqual(self.signal(report,'crew','retry')['repository_refs'], {'doc':[blob + ':L6']})
+                                     {'known issue':[blob + ':L6']})
+                    self.assertEqual(self.signal(report,'crew','retry')['repository_refs'], {'doc':[blob + ':L12']})
 
 
     def test_collector_boundaries(self):

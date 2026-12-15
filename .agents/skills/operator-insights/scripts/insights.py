@@ -50,10 +50,17 @@ PATTERNS = {name: re.compile(expr, re.I) for name, expr in PATTERNS.items()}
 FAILED = re.compile(r'process exited with code [1-9]|exit code[: ]+[1-9]|permission denied|no such file or directory|timed out', re.I)
 
 
+RECORD_LIMIT = 1024 * 1024
+DOCUMENT_LIMIT = 8 * RECORD_LIMIT
+
+
 def run(cmd):
+    env = None
+    if cmd[0] == 'git':
+        env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_OPTIONAL_LOCKS='0')
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=15, stdin=subprocess.DEVNULL)
+                           timeout=15, stdin=subprocess.DEVNULL, env=env)
         if p.returncode == 0:
             return p.stdout.decode(errors='replace')
     except (OSError, subprocess.TimeoutExpired):
@@ -151,10 +158,16 @@ def sources(a):
         yield from transcripts(Path(os.getenv('CLAUDE_CONFIG_DIR') or home / '.claude') / 'projects', 'claude')
         pi = Path(os.getenv('PI_CODING_AGENT_DIR') or home / '.pi/agent')
         yield from transcripts(Path(os.getenv('PI_CODING_AGENT_SESSION_DIR') or pi / 'sessions'), 'pi')
+    seen_extra = set()
     for root in a.extra:
         for path in ([root] if root.is_file() else walk(root)):
             if not path.is_symlink() and path.name.endswith(('.prompt.md', '.log', 'history.jsonl')):
-                yield path, 'extra', str(path)
+                path = path.resolve()
+                stat = path.stat()
+                key = (stat.st_dev, stat.st_ino)
+                if key not in seen_extra:
+                    seen_extra.add(key)
+                    yield path, 'extra', str(path)
 
 
 def transcripts(root, harness, namespace='native'):
@@ -209,7 +222,7 @@ def scan(path, harness, identity, counts):
             if (status and status[1].strip('0')) or (not status and FAILED.search(output[:2048])):
                 record('failure', output[:4096], directory)
 
-    read_errors = (ValueError, OSError, EOFError, RecursionError, AttributeError, TypeError)
+    read_errors = (MemoryError, ValueError, OSError, EOFError, RecursionError, AttributeError, TypeError)
     if path.suffix == '.zst':
         try:
             from compression import zstd
@@ -221,14 +234,25 @@ def scan(path, harness, identity, counts):
     else:
         opener = open
     try:
-        with opener(path, 'rt', errors='replace') as f:
+        with opener(path, 'rb') as f:
             if harness == 'opencode':
-                for kind, text in events(json.load(f)):
+                data = f.read(DOCUMENT_LIMIT + 1)
+                if len(data) > DOCUMENT_LIMIT:
+                    counts['skipped_oversized'] += 1
+                    return None, hits
+                for kind, text in events(json.loads(data)):
                     record(kind,text)
             elif path.name.endswith('.prompt.md'):
-                record('extra prompt', f.read(32001))
+                record('extra prompt', f.read(32001).decode(errors='replace'))
             else:
-                for line in f:
+                valid = malformed = False
+                while line := f.readline(RECORD_LIMIT + 1):
+                    if len(line) > RECORD_LIMIT:
+                        counts['skipped_oversized'] += 1
+                        while line and not line.endswith(b'\n'):
+                            line = f.readline(65536)
+                        continue
+                    line = line.decode(errors='replace')
                     if path.suffix == '.log':
                         if FAILED.search(line[:2048]):
                             record('extra log failure', line[:4096])
@@ -240,8 +264,14 @@ def scan(path, harness, identity, counts):
                             record('extra prompt', j.get('display',''))
                         else:
                             consume(j)
+                        valid = True
                     except (ValueError, TypeError, AttributeError, RecursionError):
+                        malformed = True
                         counts['unrecognized_records'] += 1
+                if path.suffix != '.log' and not valid:
+                    if malformed:
+                        counts['malformed_files'] += 1
+                    return None, hits
     except read_errors:
         counts['unreadable_files'] += 1
         return None, set()
@@ -295,7 +325,7 @@ def mine(name, checkout, gh, counts):
             if len(refs) < 5 and ref not in refs:
                 refs.append(ref)
 
-    coverage = {'history': 'unavailable', 'commits': 0}
+    coverage = {'history': 'unavailable', 'commits': 0, 'docs': 'unavailable'}
     if checkout:
         path, rev = checkout
         git = ['git','-C',str(path)]
@@ -308,6 +338,7 @@ def mine(name, checkout, gh, counts):
                 coverage['commits'] += 1
                 add('commit',sha[:12],msg)
         tree = run(git + ['ls-tree','-rz',rev])
+        coverage['docs'] = 'available' if tree is not None else 'incomplete'
         for entry in (tree or '').split('\0'):
             meta, _, doc = entry.partition('\t')
             if not doc.lower().endswith(('.md','.rst','.txt')) or not meta.startswith('100'):
@@ -315,11 +346,21 @@ def mine(name, checkout, gh, counts):
             blob = meta.split()[-1]
             body = run(git + ['cat-file','blob',blob])
             if body is None:
+                coverage['docs'] = 'incomplete'
                 continue
             known_file = bool(re.search(r'known[ _-]issues',doc,re.I))
             known_section = 0
+            fence = ''
             for i, line in enumerate(body.split('\n'), 1):
-                heading = re.match(r'^ {0,3}(#{1,6})(?:\s|$)', line)
+                heading = None
+                marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
+                if fence:
+                    if marker and marker[1].startswith(fence) and not marker[2].strip():
+                        fence = ''
+                elif marker and (marker[1][0] == '~' or '`' not in marker[2]):
+                    fence = marker[1]
+                else:
+                    heading = re.match(r'^ {0,3}(#{1,6})(?:\s|$)', line)
                 if heading and (not known_section or len(heading[1]) <= known_section):
                     known_section = len(heading[1]) if re.search(r'known[ _-]issues', line, re.I) else 0
                 if known_file or known_section or doc.lower().startswith(('docs/','readme')):
