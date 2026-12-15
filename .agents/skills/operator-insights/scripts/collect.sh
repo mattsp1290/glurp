@@ -4,6 +4,11 @@ set -eu
 umask 077
 case ${XDG_CONFIG_HOME-} in /*) ;; *) echo 'Set an absolute XDG_CONFIG_HOME.' >&2; exit 2;; esac
 case ${XDG_DATA_HOME-} in /*) ;; *) echo 'Set an absolute XDG_DATA_HOME.' >&2; exit 2;; esac
+opencode=false
+if [ "${1-}" = --opencode ]; then
+    opencode=true
+    shift
+fi
 if [ "$#" -gt 1 ]; then
     echo 'Expected at most one SSH destination.' >&2
     exit 2
@@ -27,4 +32,8 @@ if ! ssh -o BatchMode=yes -o ConnectTimeout=8 "$dest" true </dev/null >/dev/null
 fi
 # The caller supplies a fresh config directory on each run.
 "$binary" host add source "$dest" >/dev/null
-exec "$binary" glurp source --harness codex --harness claude --harness pi
+set -- glurp source --harness codex --harness claude --harness pi
+if [ "$opencode" = true ]; then
+    set -- "$@" --harness opencode
+fi
+exec "$binary" "$@"

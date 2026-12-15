@@ -442,6 +442,25 @@ esac
                     self.assertEqual(self.signal(report,'crew','retry')['repository_refs'], {'doc':[blob + ':L12']})
 
 
+    def test_collector_opencode_opt_in(self):
+        self.write('ssh', '#!/bin/sh\necho "$*" >> "$CALLS"\n').chmod(0o700)
+        self.write('glurp', """#!/bin/sh
+if [ "$1" = glurp ]; then
+    echo "$*" >> "$CALLS"
+    ssh transfer
+fi
+""").chmod(0o700)
+        log = self.root / 'calls'
+        self.env.update(XDG_DATA_HOME=str(self.root), XDG_CONFIG_HOME=str(self.root),
+                        GLURP_BIN='glurp', CALLS=str(log))
+        subprocess.run(['sh', HERE.parent / 'scripts' / 'collect.sh', '--opencode', 'destination'],
+                       env=self.env, check=True)
+        probe, selection, transfer = log.read_text().splitlines()
+        self.assertIn('--harness opencode', selection)
+        for line in (probe, transfer):
+            for option in ('StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'CheckHostIP=no'):
+                self.assertIn('-o ' + option, line)
+
     def test_collector_boundaries(self):
         cmd = ['sh', HERE.parent / 'scripts' / 'collect.sh']
         self.write('ssh', '#!/bin/sh\necho "$*" >> "$HOME/connections"\n').chmod(0o700)
