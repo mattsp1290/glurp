@@ -193,6 +193,64 @@ class RegressionTest(unittest.TestCase):
                                  ('glurp','git status'), ('beans','status inspection'), ('glurp','status inspection'),
                                  ('beans','timeouts'), ('glurp','permission failure')})
 
+    def test_shell_outputs(self):
+        def call(name, key, **args):
+            return {'type':'response_item', 'payload':{'type':'function_call', 'call_id':key,
+                    'name':name, 'arguments':json.dumps(args)}}
+
+        def output(key, text):
+            return {'payload':{'type':'function_call_output','call_id':key,'output':text}}
+
+        self.rows('hosts/source/codex/one.jsonl',
+                  {'type':'session_meta','payload':{'cwd':'/work/crew'}},
+                  {'payload':{'type':'custom_tool_call','name':'exec','call_id':'a',
+                              'input':"await run('git worktree list')"}},
+                  {'payload':{'type':'custom_tool_call_output','call_id':'a',
+                              'output':[{'type':'text','text':'Script failed exit code 1 permission denied'}]}},
+                  {'payload':{'type':'custom_tool_call','name':'exec','call_id':'ok','input':'run()'}},
+                  {'payload':{'type':'custom_tool_call_output','call_id':'ok','output':[
+                      {'type':'text','text':'Process exited with code 0'}, {'type':'text','text':'timed out'},
+                      {'type':'text','text':json.dumps({'exit_code':0,'output':'timed out'})}]}},
+                  call('wait_agent','b'), output('b','timed out'),
+                  output('unknown','file not found: timed out'),
+                  call('exec_command','c',cmd='git status',workdir='../beans'),
+                  output('c','Process running with session ID 42'),
+                  call('write_stdin','d',session_id=42,chars=''),
+                  output('d','Process exited with code 1\ntimed out'),
+                  call('write_stdin','e',session_id=43,chars=''), output('e','timed out'),
+                  call('bash','f',command='git status'), output('f','Process exited with code 0\ntimed out'))
+        pairs = {(r['repo'],r['signal']) for r in self.archive()['evidence']}
+        self.assertEqual(pairs,{('crew','git worktree'),('crew','worktree selection'),
+                                ('crew','git status'),('crew','status inspection'),('crew','permission failure'),
+                                ('beans','git status'),('beans','status inspection'),('beans','timeouts')})
+
+    def test_explicit_attribution(self):
+        records = []
+        for key, (cmd, directory, error) in enumerate([
+                ('crew resume','/work','crew: permission denied'),
+                ('beans doctor','/work/crew','beans: timed out'),
+                ('crew status && beans status','/work/glurp','crew beans: permission denied'),
+                ('git -C "../beans" status','/work/crew','no such file or directory'),
+                ('git -C .. status','/work/beans/subdir','')]):
+            records.extend([{'payload':{'type':'function_call','name':'exec_command','call_id':str(key),
+                            'arguments':json.dumps(dict(cmd=cmd, workdir=directory))}},
+                            {'payload':{'type':'function_call_output','call_id':str(key),'output':error}}])
+        self.rows('hosts/source/codex/one.jsonl', *records)
+        pairs = {(r['repo'],r['signal']) for r in self.archive()['evidence']}
+        self.assertEqual(pairs,{('crew','resume'),('crew','permission failure'),('beans','status inspection'),
+                                ('beans','timeouts'),('beans','missing file')})
+
+    def test_agent_prompts(self):
+        prompt = {'role':'user','content':'crew resume'}
+        self.rows('hosts/source/claude/one.jsonl',dict(prompt,isSidechain=True))
+        self.rows('hosts/source/claude/subagents/two.jsonl',prompt)
+        self.rows('hosts/source/codex/one.jsonl',
+                  {'type':'session_meta','payload':{'source':{'subagent':{}}}},prompt)
+        self.rows('hosts/source/codex/two.jsonl',prompt)
+        sources = self.signal(self.archive(),'crew','resume')['sources']
+        self.assertEqual(sources['prompt']['count'],1)
+        self.assertEqual(sources['agent prompt']['count'],3)
+
     def test_bounded_inputs(self):
         large = 'x' * (1024 * 1024 + 1)
         self.write('hosts/source/claude/one.jsonl',large + '\n{"role":"user","content":"crew resume"}')

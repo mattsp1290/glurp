@@ -1,6 +1,6 @@
 {"type":"session_meta","payload":{"cwd":"projects/crew"}}
 {"type":"event_msg","payload":{"type":"user_message","message":"How do I resume the session? PRIVATE_CANARY"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"How do I resume the session? PRIVATE_CANARY"}]}}
-{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"}}
-{"type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 1\nPermission denied PRIVATE_CANARY"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"shell","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"}}
+{"type":"response_item","payload":{"call_id":"shell","type":"function_call_output","output":"Process exited with code 1\nPermission denied PRIVATE_CANARY"}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"resize the viewport"}]}}

@@ -96,6 +96,24 @@ def blocks(value):
                      if b.get('type') in ('text', 'input_text') and isinstance(b.get('text'), str))
 
 
+def shell_results(value):
+    # Custom exec can return multiple structured results or a header and text blocks.
+    plain = []
+    parts = [value] if isinstance(value, str) else (blocks([b]) for b in objects(value))
+    for part in parts:
+        if part.startswith('{'):
+            try:
+                result = as_dict(json.loads(part))
+            except (ValueError, RecursionError):
+                result = {}
+            if isinstance(result.get('output'), str) and ('exit_code' in result or 'session_id' in result):
+                yield result, result['output']
+                continue
+        plain.append(part)
+    if plain:
+        yield {}, '\n'.join(plain)
+
+
 def events(j):
     typ = j.get('type')
     p = as_dict(j.get('payload'))
@@ -180,9 +198,11 @@ def scan(path, harness, identity, counts):
     ref = harness + '-' + short(identity)
     cwd = str(path.parent) if harness == 'extra' and path.suffix != '.jsonl' else ''
     calls = {}
+    sessions = {}
+    agent = harness == 'claude' and 'subagents' in Path(identity).parts
     hits = set()
 
-    def record(kind, text, workdir=None):
+    def record(kind, text, context=None):
         nonlocal cwd
         if kind == 'cwd':
             cwd = as_str(text)
@@ -192,35 +212,73 @@ def scan(path, harness, identity, counts):
         # Only attribute single-repo evidence. Large pasted context is ambiguous.
         if len(text) > 32000:
             return
-        named = set(REPO.findall(text.lower()))
-        owners = named or set(REPO.findall(cwd.lower()))
-        if workdir is not None:
-            owners = set(REPO.findall(workdir.lower()))
+        owners = set(REPO.findall((text if context is None else context).lower()))
+        if context is None and not owners:
+            owners = set(REPO.findall(cwd.lower()))
         if len(owners) == 1:
             for tag in labels(text):
                 hits.add((next(iter(owners)), tag, kind))
 
     def consume(j):
+        nonlocal agent
+        payload = as_dict(j.get('payload'))
+        if harness == 'claude' and j.get('isSidechain') is True:
+            agent = True
+        if harness == 'codex' and j.get('type') == 'session_meta':
+            agent |= 'subagent' in as_dict(payload.get('source'))
         for kind, text in events(j):
             record(kind, text)
-        payload = as_dict(j.get('payload'))
         typ = payload.get('type')
         call_id = as_str(payload.get('call_id'))
         if typ in ('function_call', 'custom_tool_call'):
-            if as_str(payload.get('name')).split('.')[-1] not in ('exec_command', 'bash'):
+            name = as_str(payload.get('name')).split('.')[-1]
+            directory = cwd
+            ownership_text = None
+            if typ == 'custom_tool_call' and name == 'exec':
+                command = as_str(payload.get('input'))
+            elif name in ('exec_command', 'bash', 'write_stdin'):
+                args = as_dict(json.loads(as_str(payload.get('arguments'))))
+                if name == 'write_stdin':
+                    session = str(args.get('session_id'))
+                    if session in sessions and call_id:
+                        calls[call_id] = (sessions[session], session)
+                    return
+                command = as_str(args.get('cmd') or args.get('command'))
+                directory = os.path.normpath(os.path.join(cwd, as_str(args.get('workdir'))))
+            else:
                 return
-            args = as_dict(json.loads(as_str(payload.get('arguments'))))
-            workdir = as_str(args.get('workdir'))
-            directory = os.path.normpath(os.path.join(cwd, workdir)) if workdir else None
+            target = re.match(r"""^\s*git\s+-C\s+(?:"([^"$`\\]+)"|'([^']+)'|([\w./-]+))(?=\s|$)""", command)
+            if target:
+                literal = next(part for part in target.groups() if part is not None)
+                directory = os.path.normpath(os.path.join(directory, literal))
+                # Replace the literal with the normalized target for repository matching.
+                ownership_text = directory + ' ' + command[target.end():]
+            context = ownership_text or command
+            if not REPO.search(context):
+                context = directory
             if call_id:
-                calls[call_id] = directory if directory is not None else cwd
-            record('command', args.get('cmd'), directory)
-        elif typ == 'function_call_output':
-            directory = calls.pop(call_id, None)
-            output = blocks(payload.get('output'))
-            status = re.search(r'Process exited with code ([0-9]+)', output[:2048])
-            if (status and status[1].strip('0')) or (not status and FAILED.search(output[:2048])):
-                record('failure', output[:4096], directory)
+                calls[call_id] = (' '.join(REPO.findall(context.lower())), None)
+            record('command', command, context)
+        elif typ in ('function_call_output', 'custom_tool_call_output') and call_id in calls:
+            directory, session = calls.pop(call_id)
+            value = payload.get('output')
+            for result, output in shell_results(value):
+                status = result.get('exit_code')
+                running = result.get('session_id')
+                if not isinstance(running, int):
+                    match = re.search(r'^Process running with session ID (\d+)', output[:2048], re.M)
+                    running = match[1] if match else None
+                if running is not None:
+                    sessions[str(running)] = directory
+                if type(status) is not int:
+                    match = re.search(r'^(?:Process exited with code|Script failed exit code) (-?\d+)',
+                                      output[:2048], re.M | re.I)
+                    status = int(match[1]) if match else None
+                if session and status is not None:
+                    sessions.pop(session, None)
+                if status or (status is None and FAILED.search(output[:2048])):
+                    message = output[:4096]
+                    record('failure', message, message if REPO.search(message) else directory)
 
     read_errors = (MemoryError, ValueError, OSError, EOFError, RecursionError, AttributeError, TypeError)
     if path.suffix == '.zst':
@@ -275,6 +333,8 @@ def scan(path, harness, identity, counts):
     except read_errors:
         counts['unreadable_files'] += 1
         return None, set()
+    if agent:
+        hits = {(owner, tag, 'agent prompt' if kind == 'prompt' else kind) for owner, tag, kind in hits}
     return ref, hits
 
 
