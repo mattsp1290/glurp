@@ -19,7 +19,7 @@ GLURP_BIN="${GLURP_BIN:-glurp}" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$w
   sh "$skill/scripts/collect.sh" localhost
 ```
 
-Both XDG directories must be absolute. The collector gives the probe and each glurp transfer the same host-key policy through an SSH wrapper on the collector’s PATH. OpenSSH uses its existing configuration with strict host-key checking enabled and host-key updates disabled.
+Both XDG directories must be absolute. The collector gives the probe and each glurp transfer the same host-key policy through an SSH wrapper on the collector’s PATH. OpenSSH uses its existing configuration with strict host-key checking enabled and both host-key updates and host-IP recording disabled.
 
 The collector runs `glurp glurp source` with the Codex, Claude and pi harnesses selected. OpenCode collection uses its remote CLI. Where that is desired and permitted, run `glurp glurp source --harness opencode` with the same binary and XDG directories. Existing OpenCode JSON exports in a glurp archive work directly.
 

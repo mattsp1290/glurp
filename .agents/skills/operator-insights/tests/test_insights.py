@@ -1,4 +1,5 @@
 """Exercise the public CLI against disposable archive and repository fixtures."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -7,9 +8,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / 'scripts' / 'insights.py'
+
+
+def fixture_env(**kwargs):
+    return dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+                GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.hooksPath',
+                GIT_CONFIG_VALUE_0=os.devnull, **kwargs)
 
 
 class InsightsTest(unittest.TestCase):
@@ -46,14 +54,15 @@ class InsightsTest(unittest.TestCase):
                 directory.mkdir()
                 shutil.copyfile(HERE / 'fixtures' / filename, directory / filename)
             repo = root / 'repo'
-            subprocess.run(['git', 'init', '-q', repo], check=True)
+            env = fixture_env()
+            subprocess.run(['git', 'init', '-q', repo], check=True, env=env)
             git = ['git', '-C', repo]
             doc = repo / 'KNOWN_ISSUES.md'
             doc.write_text('Cannot resume after a permission denied error. PRIVATE_CANARY')
-            subprocess.run(git + ['add', '.'], check=True)
+            subprocess.run(git + ['add', '.'], check=True, env=env)
             for msg in (HERE / 'fixtures/history.txt').read_text().splitlines():
                 subprocess.run(git + ['-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
-                                      'commit', '-q', '--allow-empty', '-m', msg], check=True)
+                                      'commit', '-q', '--allow-empty', '-m', msg], check=True, env=env)
             cmd = [sys.executable, '-IS', SCRIPT, '--offline', '--archive', root, '--repo', 'crew=' + str(repo)]
             output = subprocess.check_output(cmd, text=True)
             self.assertEqual(output, subprocess.check_output(cmd, text=True))
@@ -80,8 +89,7 @@ class RegressionTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.env = dict(os.environ, HOME=tmp.name, PATH=tmp.name + os.pathsep + os.defpath,
-                        GIT_CONFIG_NOSYSTEM='1')
+        self.env = fixture_env(HOME=tmp.name, PATH=tmp.name + os.pathsep + os.defpath)
 
     def write(self, path, content):
         target = self.root / path
@@ -143,9 +151,19 @@ class RegressionTest(unittest.TestCase):
         self.assertEqual(report['counts']['sessions'], 2)
 
     def test_raw_filename(self):
-        self.rows('hosts/source/codex/' + os.fsdecode(b'\xff') + '.jsonl',
-                  {'role':'user','content':'crew resume'})
+        try:
+            self.rows('hosts/source/codex/' + os.fsdecode(b'\xff') + '.jsonl',
+                      {'role':'user','content':'crew resume'})
+        except OSError as exc:
+            if exc.errno in (errno.EILSEQ, errno.EINVAL):
+                self.skipTest('filesystem rejects non-UTF-8 filenames')
+            raise
         self.signal(self.archive(), 'crew', 'resume')
+
+    def test_raw_filename_rejected(self):
+        with patch.object(self, 'rows', side_effect=OSError(errno.EILSEQ, 'invalid filename')):
+            with self.assertRaises(unittest.SkipTest):
+                self.test_raw_filename()
 
     def test_private_diagnostic(self):
         for options in [('--archve', 'PRIVATE_CANARY'), ('--native=PRIVATE_CANARY',)]:
@@ -267,6 +285,7 @@ esac
         for line in lines:
             self.assertIn('-o StrictHostKeyChecking=yes', line)
             self.assertIn('-o UpdateHostKeys=no', line)
+            self.assertIn('-o CheckHostIP=no', line)
 
 
 if __name__ == '__main__':
