@@ -243,5 +243,31 @@ esac
                     self.assertEqual(self.signal(report,'crew','retry')['repository_refs'], {'doc':[blob + ':L6']})
 
 
+    def test_collector_boundaries(self):
+        cmd = ['sh', HERE.parent / 'scripts' / 'collect.sh']
+        self.write('ssh', '#!/bin/sh\necho "$*" >> "$HOME/connections"\n').chmod(0o700)
+        self.write('glurp', '#!/bin/sh\nif [ "$1" = glurp ]; then ssh remote "sh -s"; fi\n').chmod(0o700)
+        self.env.update(XDG_DATA_HOME=str(self.root), XDG_CONFIG_HOME=str(self.root), GLURP_BIN='glurp')
+        log = self.root / 'connections'
+        for var, args in [('XDG_DATA_HOME',[]), ('XDG_CONFIG_HOME',[]), (None,['']),
+                          (None,['remote','extra']), (None,['PRIVATE_CANARY!'])]:
+            with self.subTest(var=var,args=args):
+                env = dict(self.env)
+                if var:
+                    env[var] = 'relative'
+                result = subprocess.run(cmd + args, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertTrue(result.stderr.strip())
+                self.assertNotIn('PRIVATE_CANARY', result.stderr)
+                self.assertFalse(log.exists())
+        log.unlink(missing_ok=True)
+        subprocess.run(cmd,env=self.env,check=True)
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn('-o StrictHostKeyChecking=yes', line)
+            self.assertIn('-o UpdateHostKeys=no', line)
+
+
 if __name__ == '__main__':
     unittest.main()

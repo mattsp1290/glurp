@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$INSIGHTS_SSH" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "$@"
